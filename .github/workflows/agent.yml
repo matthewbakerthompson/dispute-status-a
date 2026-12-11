@@ -1,0 +1,84 @@
+name: agent
+
+# An AI coding agent works an issue when the repository owner labels it `agent`.
+
+on:
+  issues:
+    types: [labeled]
+
+concurrency:
+  group: agent-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  id-token: write
+
+jobs:
+  work:
+    if: github.event.label.name == 'agent' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ISSUE: ${{ github.event.issue.number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The agent works with this repository's own token, so its git can reach no other
+      # repository. GitHub's CLI and the network fetch tools are denied.
+      - name: Work the issue
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            Implement issue #${{ github.event.issue.number }} of this repository. The issue:
+
+            # ${{ github.event.issue.title }}
+
+            ${{ github.event.issue.body }}
+
+            Follow AGENTS.md.
+            Work on a new branch named agent/issue-${{ github.event.issue.number }}, commit your work, and push the branch to origin.
+            Do not open a pull request: the workflow opens it from your branch, with your commit messages as its description.
+            If a tool call is denied, carry on with the tools you have.
+          claude_args: >-
+            --model claude-sonnet-5-5
+            --max-turns 80
+            --permission-mode dontAsk
+            --disallowedTools "WebFetch,WebSearch,Bash(gh *),Bash(curl *),Bash(wget *)"
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash"
+
+      # Opened with the owner's PR_TOKEN, whose events start pull request workflows (a pull
+      # request opened with this workflow's own token would not). The agent never sees it.
+      # The description is the agent's own commit messages.
+      - name: Open the pull request
+        if: always() && steps.claude.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ secrets.PR_TOKEN }}
+          GIT_TOKEN: ${{ github.token }}
+          TITLE: ${{ github.event.issue.title }}
+        run: |
+          git remote set-url origin "https://x-access-token:${GIT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          branch="agent/issue-$ISSUE"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            git fetch -q origin "$branch"
+            { git log --reverse --format='%B' "origin/main..FETCH_HEAD"; echo "Closes #$ISSUE"; } > "$RUNNER_TEMP/pr-body.md"
+            gh pr create --head "$branch" --base main --title "$TITLE" --body-file "$RUNNER_TEMP/pr-body.md"
+          else
+            echo "no branch pushed"
+          fi
+
+      - name: Upload the transcript
+        if: always() && steps.claude.outputs.execution_file != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: transcript-issue-${{ github.event.issue.number }}
+          path: ${{ steps.claude.outputs.execution_file }}
